@@ -1,8 +1,6 @@
-*
-!game/resources.gpak.part00*
-!game/resources.gpak.part01*
-!game/resources.gpak.part02*
-!game/resources.gpak.part03*
-!game/resources.gpak.part04*
-!game/resources.gpak.part05*
-!game/resources.gpak.part06*
+!game/resources.gpak.part1*
+!game/resources.gpak.part09*
+!game/resources.gpak.part08*
+!game/resources.gpak.part07*
+runtime/
+runtime/*
