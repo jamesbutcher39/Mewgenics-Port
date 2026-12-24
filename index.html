@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mewgenics - Web Port</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  #wrap { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
+  #canvas { width: 100vw; height: 100vh; display: block; outline: none; background: #000; image-rendering: auto; }
+  #status { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); color: #ffdede;
+            font: 14px/1.4 system-ui, sans-serif; background: rgba(60, 8, 8, .92); padding: 10px 16px;
+            border: 1px solid #a33; border-radius: 6px; pointer-events: none; z-index: 30; max-width: 80vw; }
+  #status:empty { display: none; }
+
+  /* loading screen */
+  #loader { position: fixed; inset: 0; z-index: 20; display: flex; align-items: center; justify-content: center;
+            background: radial-gradient(circle at 50% 42%, #19191d 0%, #0e0e11 62%, #09090b 100%);
+            color: #d8d8dc; font-family: system-ui, "Segoe UI", Roboto, sans-serif; transition: opacity .45s ease; }
+  #loader.ld-out { opacity: 0; pointer-events: none; }
+  .ld-box { width: min(580px, 88vw); }
+  .ld-text { font-size: 16px; letter-spacing: .01em; margin-bottom: 10px; color: #cfcfd4;
+             font-variant-numeric: tabular-nums; }
+  .ld-bar { position: relative; height: 10px; border-radius: 999px; background: #1c1c21; overflow: hidden;
+            box-shadow: inset 0 0 0 1px rgba(255,255,255,.05), inset 0 2px 4px rgba(0,0,0,.45); margin-bottom: 14px; }
+  .ld-fill { height: 100%; width: 0%; margin-left: 0%; border-radius: inherit;
+             background: linear-gradient(90deg, #c88a2a 0%, #f2c14e 55%, #ffe08a 100%);
+             box-shadow: 0 0 14px rgba(242,193,78,.35); }
+  .ld-cells { position: relative; display: grid; grid-template-columns: repeat(30, 1fr); gap: 4px; }
+  .ld-cell { aspect-ratio: 1 / 1; border-radius: 4px; background: #202026;
+             box-shadow: inset 0 0 0 1px rgba(255,255,255,.035); }
+  .ld-cell.ld-on { background: linear-gradient(135deg, #f7d36b 0%, #e3a73a 100%);
+                   box-shadow: 0 0 9px rgba(240,187,74,.32), inset 0 1px 0 rgba(255,255,255,.28); }
+  /* starting state: static sheen over the grid, warmer text; the bar segment and dots are advanced
+     in JS at ~10 Hz instead of via CSS keyframes so the overlay does not keep the compositor busy
+     while the game is finishing its startup work. */
+  .ld-cells::after { content: ''; position: absolute; inset: 0; pointer-events: none; border-radius: 4px;
+                     background: linear-gradient(105deg, transparent 38%, rgba(255,240,200,.42) 50%, transparent 62%);
+                     background-size: 260% 100%; background-repeat: no-repeat; background-position: 130% 0;
+                     opacity: 0; }
+  #loader.ld-starting .ld-cells::after { opacity: .75; background-position: 52% 0; }
+  #loader.ld-starting .ld-text { color: #f2d98c; }
+  #loader.ld-starting .ld-cell.ld-on { background: linear-gradient(135deg, #ffe9a8 0%, #f0c254 100%);
+                                       box-shadow: 0 0 12px rgba(242,200,90,.42), inset 0 1px 0 rgba(255,255,255,.34); }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="canvas" tabindex="0" width="1280" height="720"></canvas></div>
+
+<div id="loader">
+  <div class="ld-box">
+    <div class="ld-text" id="ldText">Loading</div>
+    <div class="ld-bar"><div class="ld-fill" id="ldFill"></div></div>
+    <div class="ld-cells" id="ldCells"></div>
+  </div>
+</div>
+
+<div id="status"></div>
+<script>
+  // Static-hosting aware config. All URLs are relative to this directory by default:
+  //
+  //   ?m64=0        use the legacy wasm32 build in this folder (web/mew.js, web/mew.wasm)
+  //   ?wasm=URL     load mew.js from another location (e.g. a jsDelivr copy of this folder)
+  //   ?exe=URL      URL of the rebased Mewgenics.exe (default: game/Mewgenics.exe)
+  //   ?gpak=URL     URL of resources.gpak or of its first chunk (default: game/resources.gpak)
+  //   ?index=URL    explicit gpak index JSON URL (default: <gpak>.index.json)
+  //   ?manifest=URL explicit chunk manifest URL (default: <gpak>.manifest.json)
+  //   ?coi=0        skip the COOP/COEP service-worker shim (page already isolated)
+  //   ?range=1      use 2 MiB HTTP Range blocks for on-demand gpak loading (default: whole parts)
+  //
+  // When the folder is served as-is (web64/mew.js next to this page, with
+  // game/resources.gpak.index.json + 19.8 MB chunk manifest) no parameters are needed.
+  var Q = new URLSearchParams(location.search);
+  var baseUrl = location.href.replace(/[?#].*$/, '').replace(/[^/]*$/, '');
+  var abs = function (u) { try { return new URL(u, baseUrl).href; } catch (e) { return u; } };
+  var m64 = !/[?&]m64=0\b/.test(location.search) && !/[?&]m32=1\b/.test(location.search);
+  // Default layout: this page is the root index.html, the wasm64 runtime is runtime/mew.js and
+  // the user's own data (rebased exe, archive index/manifest, chunks) lives under game/.
+  // Legacy layout (web/serve.py serving web/): index.html in web/, runtime in ../web64/.
+  var legacy = /\/web\/[^/]*$/.test(location.pathname);
+  var runtimeBase = legacy ? abs('../web64/') : abs('runtime/');
+  var defaultGame = legacy ? abs('../game/') : abs('game/');
+  var wasmJs = Q.get('wasm') ? abs(Q.get('wasm')) : runtimeBase + 'mew.js';
+  if (!m64) wasmJs = Q.get('wasm') ? abs(Q.get('wasm')) : abs('mew.js');
+  var gameDir = Q.get('game') ? abs(Q.get('game').replace(/\/?$/, '/')) : defaultGame;
+  var cfg = {
+    moduleUrl: wasmJs,
+    wasmUrl: wasmJs,
+    wasmDir: wasmJs.replace(/[^/]*$/, ''),
+    exeUrl: Q.get('exe') ? abs(Q.get('exe')) : (legacy ? abs('../exe/Mewgenics.exe') : gameDir + 'Mewgenics.exe'),
+    gpakUrl: Q.get('gpak') ? abs(Q.get('gpak')) : gameDir + 'resources.gpak',
+    gameDir: gameDir,
+    gameDirUrl: gameDir,
+  };
+  if (Q.get('index')) cfg.gpakIndexUrl = abs(Q.get('index'));
+  cfg.vdecUrl = abs('lib/vorbis_dec.wasm');
+  if (Q.get('manifest')) { cfg.gpakManifestUrl = abs(Q.get('manifest')); cfg.wasmChunksManifestUrl = abs(Q.get('manifest').replace(/resources\.gpak/i, 'mew.wasm')); }
+  window.MEWGENICS_WEB_CONFIG = cfg;
+  window.MEW_WASM64 = m64;
+</script>
+<script>
+  // ---------------------------------------------------------------- loading screen / on-demand loading
+  // window.mewLoad shows how many parts have loaded and builds the SharedArrayBuffer cache used by
+  // the runtime's VFS (see lib/vfs.js). Nothing is prefetched: parts/blocks are fetched only when
+  // the game reads data from them.
+  window.mewLoad = (function () {
+    var cfg = window.MEWGENICS_WEB_CONFIG;
+    function absu(u) { try { return new URL(u, location.href).href; } catch (e) { return u; } }
+    function dirOf(u) { return String(u).replace(/[^/]*$/, ''); }
+    function el(id) { return document.getElementById(id); }
+    var L = {
+      hidden: false, started: false, starting: false, cats: [], byUrl: new Map(),
+      totalParts: 0, totalBytes: 0, partial: new Map(), spc: null,
+      frames: 0, bright: false, brightN: 0, doneT: 0, sc: null, sctx: null, rafN: 0, timer: null,
+      lastLive: -1, lastParts: -1, lastLiveT: 0,
+    };
+    window.mewLoadState = L;
+
+    function mb(b) { return (b / 1048576).toFixed(1); }
+
+    function pickChunks(name) {
+      return function (man) {
+        for (var i = 0; i < (man.files || []).length; i++) {
+          var f = man.files[i];
+          if (new RegExp('(^|/)' + name.replace(/\./g, '\\.') + '$', 'i').test(f.path || '')) return f.chunks;
+        }
+        return man.chunks || null;
+      };
+    }
+    async function getChunks(manifestUrl, fileUrl, pick) {
+      try {
+        var r = await fetch(manifestUrl, { cache: 'no-store' });
+        if (r.ok) {
+          var chunks = pick(await r.json());
+          if (chunks && chunks.length) return chunks;
+        }
+      } catch (e) {}
+      try {
+        var hr = await fetch(fileUrl, { method: 'HEAD' });
+        var len = Number(hr.headers.get('Content-Length')) || 0;
+        if (hr.ok && len > 0) return [{ name: fileUrl, size: len, offset: 0 }];
+      } catch (e2) {}
+      return null;
+    }
+    function makeCat(id, chunks, base) {
+      var parts = (chunks || []).map(function (c) {
+        return { url: new URL(c.name, base).href, size: Number(c.size) || 0, offset: Number(c.offset) || 0 };
+      }).sort(function (a, b) { return a.offset - b.offset; });
+      var cat = { id: id, parts: parts, done: new Uint8Array(parts.length), doneCount: 0, bytes: 0, totalBytes: 0, cells: [] };
+      for (var i = 0; i < parts.length; i++) {
+        cat.totalBytes += parts[i].size;
+        L.byUrl.set(parts[i].url, { cat: cat, idx: i });
+      }
+      L.cats.push(cat); L.totalParts += parts.length; L.totalBytes += cat.totalBytes;
+      return cat;
+    }
+    function buildDom() {
+      var host = el('ldCells');
+      for (var ci = 0; ci < L.cats.length; ci++) {
+        var c = L.cats[ci];
+        for (var k = 0; k < c.parts.length; k++) {
+          var d = document.createElement('div');
+          d.className = 'ld-cell';
+          host.appendChild(d);
+          c.cells.push(d);
+        }
+      }
+    }
+
+    function render() {
+      if (L.hidden) return;
+      var live = 0, parts = 0;
+      for (var i = 0; i < L.cats.length; i++) {
+        var c = L.cats[i];
+        if (c.id === 'gpak' && L.spc) continue;
+        live += c.bytes; parts += c.doneCount;
+      }
+      for (var pv of L.partial.values()) live += pv;
+      var spc = L.spc, g = null;
+      for (var gi = 0; gi < L.cats.length; gi++) if (L.cats[gi].id === 'gpak') g = L.cats[gi];
+      if (spc && g) {
+        var H = spc.i32, maskBase = spc.maskBase;
+        var maskHas = function (k) { return (Atomics.load(H, maskBase + (k >> 5)) & (1 << (k & 31))) !== 0; };
+        if (spc.mode === 0) {
+          for (var k = 0; k < g.parts.length; k++) {
+            if (!g.done[k] && maskHas(k)) {
+              g.done[k] = 1; g.doneCount++; g.bytes += g.parts[k].size;
+              if (g.cells[k]) g.cells[k].classList.add('ld-on');
+            }
+          }
+          live += g.bytes; parts += g.doneCount;
+        } else {
+          var B = spc.blockSize, store = spc.storeSize, nBlocks = spc.nUnits;
+          var bytes = 0;
+          for (var b = 0; b < nBlocks; b++) {
+            if (maskHas(b)) bytes += Math.min(B, store - b * B);
+          }
+          for (var p = 0; p < g.parts.length; p++) {
+            if (g.done[p]) continue;
+            var start = g.parts[p].offset, end = start + g.parts[p].size;
+            if (!(end > start)) {
+              g.done[p] = 1; g.doneCount++;
+              if (g.cells[p]) g.cells[p].classList.add('ld-on');
+              continue;
+            }
+            var b0 = Math.floor(start / B), b1 = Math.floor((end - 1) / B), all = true;
+            for (var bb = b0; bb <= b1; bb++) { if (!maskHas(bb)) { all = false; break; } }
+            if (all) {
+              g.done[p] = 1; g.doneCount++;
+              if (g.cells[p]) g.cells[p].classList.add('ld-on');
+            }
+          }
+          live += bytes; parts += g.doneCount;
+        }
+        for (var s = 0; s < spc.slots; s++) {
+          if (Atomics.load(H, 24 + 4 * s + 1) === 1) live += Atomics.load(H, spc.progBase + s);
+        }
+      }
+      if (live > L.totalBytes) live = L.totalBytes;
+      var now = performance.now();
+      if (live !== L.lastLive || parts !== L.lastParts) {
+        L.lastLive = live; L.lastParts = parts; L.lastLiveT = now;
+      }
+      var allDone = L.totalParts > 0 && parts >= L.totalParts;
+      // With the boot-first archive layout only the parts the game reads while starting up are
+      // fetched before the title; the rest stay on demand for later. Once downloads have been
+      // idle for a moment while the game is already running, show the distinct startup state.
+      var idle = !allDone && L.totalParts > 0 && parts > 8 && L.frames > 100 &&
+                 L.lastLiveT > 0 && (now - L.lastLiveT) > 2500;
+      var starting = allDone || idle;
+      var txt;
+      if (starting) {
+        var nd = 1 + (Math.floor(performance.now() / 450) % 3);
+        txt = 'Starting game' + (nd === 1 ? '.' : nd === 2 ? '..' : '...');
+      } else {
+        txt = 'Loading (' + parts + '/' + L.totalParts + ') [' + mb(live) + ' MB / ' + mb(L.totalBytes) + ' MB]';
+      }
+      var t = el('ldText');
+      if (t && t.textContent !== txt) t.textContent = txt;
+      var ld = el('loader');
+      if (ld && L.starting !== starting) {
+        L.starting = starting;
+        ld.classList.toggle('ld-starting', starting);
+      }
+      var fill = el('ldFill');
+      if (fill) {
+        if (starting) {
+          var ph = (performance.now() % 1400) / 1400;
+          var pos = ph < 0.5 ? ph * 2 : 2 - ph * 2;
+          var w = (26 + pos * 8).toFixed(1) + '%';
+          var ml = (pos * 66).toFixed(1) + '%';
+          if (fill.style.width !== w) fill.style.width = w;
+          if (fill.style.marginLeft !== ml) fill.style.marginLeft = ml;
+        } else {
+          var ratio = L.totalBytes > 0 ? live / L.totalBytes : 0;
+          if (ratio < 0) ratio = 0; else if (ratio > 1) ratio = 1;
+          var w2 = (ratio * 100).toFixed(1) + '%';
+          if (fill.style.width !== w2) fill.style.width = w2;
+          if (fill.style.marginLeft !== '0%') fill.style.marginLeft = '0%';
+        }
+      }
+    }
+
+    var api = {};
+    api.readyDone = false;
+    api.state = function () {
+      var parts = 0, cats = [];
+      for (var i = 0; i < L.cats.length; i++) {
+        parts += L.cats[i].doneCount;
+        cats.push({ id: L.cats[i].id, done: L.cats[i].doneCount, parts: L.cats[i].parts.length });
+      }
+      var fillEl = el('ldFill');
+      var barW = fillEl ? fillEl.style.width : '';
+      return { parts: parts, totalParts: L.totalParts, totalBytes: L.totalBytes, hidden: L.hidden,
+               starting: L.starting, bar: barW,
+               mode: L.spc ? (L.spc.mode ? 'range' : 'part') : null, cats: cats,
+               text: (el('ldText') || {}).textContent };
+    };
+    api.stage = function () {};
+    api.markStarted = function () { L.started = true; };
+    api.partProgress = function (url, loaded) {
+      var u = String(url), e = L.byUrl.get(u);
+      if (!e || e.cat.done[e.idx]) return;
+      L.partial.set(u, Math.max(0, loaded || 0));
+    };
+    api.partDone = function (url, size) {
+      var u = String(url), e = L.byUrl.get(u);
+      if (!e) return;
+      var c = e.cat;
+      L.partial.delete(u);
+      if (c.done[e.idx]) return;
+      c.done[e.idx] = 1; c.doneCount++;
+      c.bytes += (size || c.parts[e.idx].size);
+      if (c.cells[e.idx]) c.cells[e.idx].classList.add('ld-on');
+      render();
+    };
+    api.hide = function (reason) {
+      if (L.hidden) return;
+      L.hidden = true;
+      console.log('[loader] hidden (' + (reason || '') + ') t=' + Math.round(performance.now()));
+      var ld = el('loader');
+      if (ld) { ld.classList.add('ld-out'); setTimeout(function () { ld.style.display = 'none'; }, 450); }
+      if (L.timer) { clearInterval(L.timer); L.timer = null; }
+      if (L.sampler) { clearInterval(L.sampler); L.sampler = null; }
+    };
+    api.showError = function (msg) {
+      var st = el('status'); if (st) st.textContent = msg;
+    };
+
+    async function probeRange(url) {
+      try {
+        var r = await fetch(url, { method: 'HEAD', cache: 'no-store' });
+        if (r.ok) {
+          var ar = r.headers.get('Accept-Ranges');
+          if (ar && /bytes/i.test(ar)) return true;
+        }
+      } catch (e) {}
+      try {
+        var ac = new AbortController();
+        var r2 = await fetch(url, { headers: { Range: 'bytes=0-0' }, cache: 'no-store', signal: ac.signal });
+        var ok = r2.status === 206;
+        try { if (r2.body && r2.body.cancel) await r2.body.cancel(); } catch (e) {}
+        try { ac.abort(); } catch (e) {}
+        return ok;
+      } catch (e) { return false; }
+    }
+
+    api.createPartCache = async function () {
+      var g = null;
+      for (var i = 0; i < L.cats.length; i++) if (L.cats[i].id === 'gpak') g = L.cats[i];
+      if (!g || !g.parts.length || typeof SharedArrayBuffer === 'undefined') return null;
+      var parts = g.parts.map(function (p) { return { url: p.url, offset: p.offset, size: p.size }; });
+      parts.sort(function (a, b) { return a.offset - b.offset; });
+      var storeSize = 0;
+      for (var k = 0; k < parts.length; k++) {
+        var e2 = parts[k].offset + parts[k].size;
+        if (e2 > storeSize) storeSize = e2;
+      }
+      // Whole-part on-demand loading is the default: each 19.8 MB part is fetched at most once
+      // when the game first reads from it (the game reads nearly the whole archive while booting,
+      // so 2 MiB Range blocks mostly add re-fetches after cache eviction). ?range=1 opts into the
+      // finer-grained 2 MiB block cache for hosts that support HTTP Range.
+      var rangeOk = false;
+      if (/[?&]range=1\b/.test(location.search)) rangeOk = await probeRange(parts[0].url);
+      var mode = rangeOk ? 1 : 0;
+      var BLOCK = 2 * 1024 * 1024;
+      var slots, slotSize, nUnits, blockSize = 0;
+      if (mode === 1) {
+        blockSize = BLOCK; slots = 96; slotSize = BLOCK;
+        nUnits = Math.ceil(storeSize / BLOCK);
+      } else {
+        slots = 10; slotSize = 0;
+        for (k = 0; k < parts.length; k++) if (parts[k].size > slotSize) slotSize = parts[k].size;
+        slotSize = Math.ceil(slotSize / 64) * 64;
+        nUnits = parts.length;
+      }
+      var maskWords = Math.max(1, Math.ceil(nUnits / 32));
+      var maskBase = 24 + slots * 4;
+      var progBase = maskBase + maskWords;
+      var hdrBytes = Math.ceil((progBase + slots) * 4 / 64) * 64;
+      var sab;
+      try { sab = new SharedArrayBuffer(hdrBytes + slots * slotSize); } catch (e) { return null; }
+      var H = new Int32Array(sab);
+      H[0] = 0x4d435053; H[1] = mode; H[2] = slots; H[3] = hdrBytes; H[4] = slotSize;
+      H[5] = maskBase; H[6] = maskWords; H[7] = 0; H[8] = 0; H[9] = parts.length;
+      H[10] = nUnits; H[11] = blockSize; H[12] = storeSize; H[13] = Math.floor(storeSize / 4294967296); H[14] = 0;
+      for (var s = 0; s < slots; s++) { H[24 + 4 * s] = -1; H[24 + 4 * s + 1] = 0; H[24 + 4 * s + 2] = 0; H[24 + 4 * s + 3] = 0; }
+      for (var w = 0; w < maskWords; w++) H[maskBase + w] = 0;
+      for (var s2 = 0; s2 < slots; s2++) H[progBase + s2] = 0;
+      L.spc = { sab: sab, i32: H, mode: mode, slots: slots, slotSize: slotSize, hdrBytes: hdrBytes,
+                maskBase: maskBase, maskWords: maskWords, progBase: progBase, blockSize: blockSize,
+                storeSize: storeSize, nUnits: nUnits, parts: parts };
+      g.done = new Uint8Array(parts.length); g.doneCount = 0; g.bytes = 0;
+      for (var c = 0; c < g.cells.length; c++) g.cells[c].classList.remove('ld-on');
+      render();
+      return { sab: sab, mode: mode, blockSize: blockSize, storeSize: storeSize, nUnits: nUnits,
+               slots: slots, slotSize: slotSize, parts: parts };
+    };
+    api.getGpakSpc = function () { return L.spc; };
+
+    function sampleBright() {
+      var cv = document.getElementById('canvas'); if (!cv) return false;
+      try {
+        if (!L.sc) {
+          L.sc = document.createElement('canvas'); L.sc.width = 32; L.sc.height = 18;
+          L.sctx = L.sc.getContext('2d', { willReadFrequently: true });
+        }
+        L.sctx.drawImage(cv, 0, 0, 32, 18);
+        var d = L.sctx.getImageData(0, 0, 32, 18).data;
+        var sum = 0;
+        for (var i = 0; i < d.length; i += 4) sum += (d[i] * 3 + d[i + 1] * 6 + d[i + 2]) / 10;
+        return (sum / (d.length / 4)) > 35;
+      } catch (e) { return false; }
+    }
+    // Sample the game canvas a few times per second. The rAF callback is registered from an
+    // interval task (after the game has already queued its own rAF for the next frame), so it runs
+    // right after the game draws and before the browser composites and clears the WebGL buffer;
+    // drawImage there sees the current frame even with preserveDrawingBuffer off.
+    L.sampler = setInterval(function () {
+      if (L.hidden) return;
+      requestAnimationFrame(function () {
+        if (L.hidden) return;
+        L.frames = (window.mewPerf && window.mewPerf.frames) || 0;
+        if (L.frames > 400) {
+          if (sampleBright()) {
+            L.brightN = (L.brightN || 0) + 1;
+            if (L.brightN >= 2) api.hide('ready');
+          } else L.brightN = 0;
+        }
+      });
+    }, 250);
+
+    api.ready = (async function () {
+      var cw = cfg.wasmDir + 'mew.wasm.manifest.json';
+      if (cfg.wasmChunksManifestUrl) cw = cfg.wasmChunksManifestUrl;
+      var ce = (cfg.exeUrl || '') + '.manifest.json';
+      var cg = (cfg.gpakUrl || '') + '.manifest.json';
+      if (cfg.gpakManifestUrl) cg = cfg.gpakManifestUrl;
+      var res = await Promise.all([
+        getChunks(cw, absu((cfg.wasmDir || '') + 'mew.wasm'), pickChunks('mew.wasm')),
+        getChunks(ce, cfg.exeUrl || '', pickChunks('Mewgenics.exe')),
+        getChunks(cg, cfg.gpakUrl || '', pickChunks('resources.gpak')),
+      ]);
+      makeCat('wasm', res[0], dirOf(cfg.wasmDir || absu('./')));
+      makeCat('exe', res[1], dirOf(cfg.exeUrl || ''));
+      makeCat('gpak', res[2], cfg.gpakUrl || '');
+      buildDom();
+      render();
+      api.readyDone = true;
+      return api.state();
+    })();
+    L.timer = setInterval(function () {
+      if (L.hidden) return;
+      render();
+      var parts = 0;
+      for (var i = 0; i < L.cats.length; i++) parts += L.cats[i].doneCount;
+      if (L.totalParts > 0 && parts >= L.totalParts) {
+        if (!L.doneT) L.doneT = performance.now();
+        if (performance.now() - L.doneT > 45000) { api.hide('timeout'); return; }
+      } else L.doneT = 0;
+    }, 100);
+    return api;
+  })();
+</script>
+<script src="lib/mew-coi.js"></script>
+<script>
+  // Load the emscripten module script (same directory or cross-origin static host).
+  // A failure to load is reported on screen instead of leaving "Loading..." forever.
+  (function () {
+    var cfg = window.MEWGENICS_WEB_CONFIG;
+    var done = false;
+    function fail(msg) {
+      if (done) return; done = true;
+      var st = document.getElementById('status'); if (st) st.textContent = msg;
+      console.error('[boot] ' + msg);
+    }
+    window.addEventListener('error', function (e) { if (!window.MEWGENICS_MODULE_FACTORY) fail('Script error: ' + (e.message || e.type)); });
+    var s = document.createElement('script');
+    s.src = cfg.moduleUrl;
+    s.async = false;
+    s.onload = function () {
+      done = true;
+      if (typeof window.MEWGENICS_MODULE_FACTORY !== 'function') { fail('Runtime loaded but factory missing: ' + cfg.moduleUrl); return; }
+      var g = document.createElement('script');
+      g.src = new URL('lib/glue.js', location.href).href;
+      g.onerror = function () { fail('Failed to load lib/glue.js '); };
+      document.body.appendChild(g);
+    };
+    s.onerror = function () { fail('Failed to load runtime ' + cfg.moduleUrl + ' (check the path or network)'); };
+    document.body.appendChild(s);
+  })();
+</script>
+</body>
+</html>
